@@ -46,7 +46,7 @@ Hooks fire in the order they appear in `.claude/settings.json`:
 
 1. `post-tool-use-tracker.sh` (PostToolUse, Edit|MultiEdit|Write) - Logs edited files and queues TypeScript checks for the affected repos
 2. `workflow-step-tracker.sh` (PostToolUse, Bash, Skill and browser tools) - Records workflow-step markers for the session
-3. `stop-build-check-enhanced.sh` (Stop) - Reruns the queued TypeScript checks and reports any errors
+3. `stop-build-check-enhanced.sh` (Stop) - Reruns the queued TypeScript check of a repo only after a TypeScript or JavaScript edit in it since the last Stop, runs the checks a Python project configures (ruff, mypy, pyright, from its own `.venv` when it has one) only on the `.py` files edited since the last Stop, and reports any errors
 4. `compact-keep.sh` and `compact-restore.sh` - The scripts listed above; each stands down when the project has its own copy, so this repo runs them once
 
 ---

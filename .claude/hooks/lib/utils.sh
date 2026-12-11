@@ -134,6 +134,11 @@ get_repo_for_file() {
     local file_path="$1"
     local project_dir="${CLAUDE_PROJECT_DIR:-$PWD}"
     local relative_path="${file_path#$project_dir/}"
+    # dirname of "/" is "/", so a path outside the project would never reach "." in the loop below.
+    if [[ "$relative_path" == /* ]]; then
+        echo ""
+        return 1
+    fi
     local dir_path
     dir_path="$(dirname "$relative_path")"
 
@@ -213,9 +218,10 @@ validate_and_run_tsc() {
         return 2
     fi
 
+    # tsc exits 2 on type errors, and callers read 2 as "skipped", so any tsc failure returns 1.
     if [[ -n "$cd_target" ]]; then
-        (cd "$cd_target" && /bin/bash -c "$sanitized" 2>&1)
+        (cd "$cd_target" && /bin/bash -c "$sanitized" 2>&1) || return 1
     else
-        /bin/bash -c "$sanitized" 2>&1
+        /bin/bash -c "$sanitized" 2>&1 || return 1
     fi
 }

@@ -2,7 +2,9 @@
 # This hook uses explicit exit-code handling throughout.
 # Do not enable set -e here, because the script intentionally aggregates failures.
 
-# Stop event hook that re-runs tracked TypeScript checks and provides
+# Stop event hook. It checks only what was edited since the last Stop of this
+# session: tsc again for a tracked repo with a TypeScript or JavaScript edit, and
+# the project's own Python checks for each edited .py file. It provides
 # instructions for error resolution.
 
 CLAUDE_PROJECT_DIR="${CLAUDE_PROJECT_DIR:-$PWD}"
@@ -19,17 +21,24 @@ SESSION_ID="$(sanitize_session_id "${SESSION_ID:-default}")"
 
 CACHE_DIR="$CLAUDE_HOME_DIR/tsc-cache/$SESSION_ID"
 
-if [[ ! -d "$CACHE_DIR" ]]; then
+EDIT_LOG="$CACHE_DIR/edited-files.log"
+# How many lines of the edit log an earlier Stop already checked.
+CHECKED_MARK="$CACHE_DIR/stop-checked-lines"
+
+if [[ ! -f "$EDIT_LOG" ]]; then
     exit 0
 fi
 
-if [[ ! -f "$CACHE_DIR/affected-repos.txt" ]]; then
-    exit 0
+total_lines=$(wc -l < "$EDIT_LOG" | tr -d ' ')
+checked_lines=$(cat "$CHECKED_MARK" 2>/dev/null || echo 0)
+if [[ ! "$checked_lines" =~ ^[0-9]+$ ]] || (( checked_lines > total_lines )); then
+    checked_lines=0
 fi
+NEW_FILES=$(tail -n +"$((checked_lines + 1))" "$EDIT_LOG" | cut -f2 | sort -u)
+echo "$total_lines" > "$CHECKED_MARK"
 
-if [[ ! -f "$CACHE_DIR/commands.txt" ]]; then
-    exit 0
-fi
+# tsc runs again only for a repo with a TypeScript or JavaScript edit since the last Stop.
+NEW_TS_REPOS=$(grep -E '\.(ts|tsx|js|jsx|mjs|cjs)$' <<< "$NEW_FILES" | while IFS= read -r f; do get_repo_for_file "$f"; done | sort -u)
 
 RESULTS_DIR="$CACHE_DIR/results"
 mkdir -p "$RESULTS_DIR"
@@ -46,6 +55,7 @@ count_tsc_errors() {
 
 while IFS= read -r repo; do
     [[ -z "$repo" ]] && continue
+    grep -qxF "$repo" <<< "$NEW_TS_REPOS" || continue
     repo_key="$(repo_cache_key "$repo")"
 
     tsc_cmd=$(awk -F'\t' -v r="$repo" '$1 == r && $2 == "tsc" {print $3}' "$CACHE_DIR/commands.txt" 2>/dev/null || echo "")
@@ -71,7 +81,72 @@ while IFS= read -r repo; do
     else
         printf "%s\t%s\t0\n" "$repo_key" "$repo" >> "$RESULTS_DIR/error-summary.txt"
     fi
-done < <(sort -u "$CACHE_DIR/affected-repos.txt")
+done < <(sort -u "$CACHE_DIR/affected-repos.txt" 2>/dev/null)
+
+# The nearest directory above a .py file that holds a pyproject.toml.
+python_project_of() {
+    local dir
+    dir="$(dirname "$1")"
+    while [[ "$dir" != "/" && "$dir" != "." ]]; do
+        [[ -f "$dir/pyproject.toml" ]] && { echo "$dir"; return 0; }
+        dir="$(dirname "$dir")"
+    done
+    return 1
+}
+
+# The project's own tool from its .venv, else one on the PATH. mypy outside the
+# project's environment cannot resolve the project's imports, so it runs only from the .venv.
+python_tool() {
+    local project="$1" tool="$2"
+    if [[ -x "$project/.venv/bin/$tool" ]]; then
+        echo "$project/.venv/bin/$tool"
+    elif [[ "$tool" != "mypy" ]]; then
+        command -v "$tool" 2>/dev/null
+    fi
+}
+
+PY_REPORT=""
+PY_PAIRS=$(grep -E '\.py$' <<< "$NEW_FILES" | while IFS= read -r f; do
+    [[ -f "$f" ]] || continue
+    project=$(python_project_of "$f") && printf '%s\t%s\n' "$project" "${f#"$project"/}"
+done)
+while IFS= read -r project; do
+    [[ -z "$project" ]] && continue
+    files=()
+    while IFS=$'\t' read -r p f; do
+        [[ "$p" == "$project" ]] && files+=("$f")
+    done <<< "$PY_PAIRS"
+    pyproject="$project/pyproject.toml"
+    checks=()
+    { grep -q '^\[tool\.ruff' "$pyproject" || [[ -f "$project/ruff.toml" || -f "$project/.ruff.toml" ]]; } && checks+=(ruff)
+    grep -q '^\[tool\.mypy' "$pyproject" && checks+=(mypy)
+    { grep -q '^\[tool\.pyright' "$pyproject" || [[ -f "$project/pyrightconfig.json" ]]; } && checks+=(pyright)
+    for check in "${checks[@]}"; do
+        bin=$(python_tool "$project" "$check")
+        [[ -z "$bin" ]] && continue
+        if [[ "$check" == "ruff" ]]; then
+            output=$(cd "$project" && "$bin" check --quiet -- "${files[@]}" 2>&1)
+        else
+            output=$(cd "$project" && "$bin" "${files[@]}" 2>&1)
+        fi
+        if [[ $? -ne 0 ]]; then
+            PY_REPORT="${PY_REPORT}
+=== $check in $project ===
+$(head -20 <<< "$output")"
+        fi
+    done
+done < <(cut -f1 <<< "$PY_PAIRS" | sort -u)
+
+if [[ -n "$PY_REPORT" ]]; then
+    {
+        echo ""
+        echo "## Python Check Errors"
+        echo "$PY_REPORT"
+        echo ""
+        echo "Please fix these errors directly in the affected files."
+        echo ""
+    } >&2
+fi
 
 if [[ "$HAS_ERRORS" == "true" ]]; then
     > "$CACHE_DIR/last-errors.txt"
@@ -136,6 +211,6 @@ $([ "${TOTAL_ERRORS:-0}" -gt 5 ] && echo "... and $((TOTAL_ERRORS - 5)) more err
 RESOLUTION
 
     exit 1
-else
-    exit 0
 fi
+[[ -n "$PY_REPORT" ]] && exit 1
+exit 0
